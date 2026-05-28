@@ -310,7 +310,10 @@ class PyTorchLayer(FrameworkLayer):
          
         elif isinstance(layer, torch.nn.Conv2d) or 'conv2d' in typestr:
              the_type = LAYER_TYPE.CONV2D
-             
+
+        elif isinstance(layer, torch.nn.Conv3d) or 'conv3d' in typestr:
+             the_type = LAYER_TYPE.CONV3D
+
         elif isinstance(layer, torch.nn.Embedding) or 'embedding' in typestr:
              the_type = LAYER_TYPE.EMBEDDING
          
@@ -338,6 +341,10 @@ class PyTorchLayer(FrameworkLayer):
             w = [torch_T_to_np(self.layer.weight.data)]
             
             if self.the_type==LAYER_TYPE.CONV2D:
+                weights = w[0]
+                biases = None
+                has_weights = True
+            elif self.the_type==LAYER_TYPE.CONV3D:
                 weights = w[0]
                 biases = None
                 has_weights = True
@@ -435,7 +442,9 @@ class PyStateDictLayer(FrameworkLayer):
             the_type = LAYER_TYPE.DENSE
         elif len(weights.shape)==4:
             the_type = LAYER_TYPE.CONV2D
-        
+        elif len(weights.shape)==5:
+            the_type = LAYER_TYPE.CONV3D
+
         return the_type
     
 
@@ -812,6 +821,14 @@ class WWFlatFile(FrameworkLayer):
             self.dims = dims
             self.weight_dims = dims
             self.skipped = False
+        elif the_type in [LAYER_TYPE.CONV3D]:
+            # assume channel is not switched; 5D weight shape (out, in, kD, kH, kW)
+            self.N = np.max(dims[0:2])
+            self.M = np.min(dims[0:2])
+            self.rf = dims[2]*dims[3]*dims[4]
+            self.dims = dims
+            self.weight_dims = dims
+            self.skipped = False
         else:
             self.skipped = True
             logger.fatal
@@ -848,9 +865,11 @@ class WWFlatFile(FrameworkLayer):
             the_type = LAYER_TYPE.DENSE
         elif len(weights.shape)==4:
             the_type = LAYER_TYPE.CONV2D
-        
+        elif len(weights.shape)==5:
+            the_type = LAYER_TYPE.CONV3D
+
         return the_type
-    
+
     @staticmethod
     def layer_type_as_str(weights):
         """Given a framework layer, determine the weightwatcher LAYER_TYPE as a STRING
@@ -863,7 +882,9 @@ class WWFlatFile(FrameworkLayer):
             the_type = DENSE
         elif len(weights.shape)==4:
             the_type = CONV2D
-        
+        elif len(weights.shape)==5:
+            the_type = CONV3D
+
         return the_type
     
     
@@ -952,11 +973,13 @@ class ONNXLayer(FrameworkLayer):
         
         if len(self.dims) == 4:
             the_type = LAYER_TYPE.CONV2D
+        elif len(self.dims) == 5:
+            the_type = LAYER_TYPE.CONV3D
         elif len(self.dims) == 2:
             the_type = LAYER_TYPE.DENSE
         else:
             logger.debug("Unsupported ONNX Layer, dims = {}".format(self.dims))
-                
+
         return the_type
 
         
@@ -1176,14 +1199,20 @@ class WWLayer:
             n_comp = M
             rf = 1
             
-        # this is very slow with describe 
+        # this is very slow with describe
         elif the_type == LAYER_TYPE.CONV2D:
             if not conv2d_fft:
                 Wmats, N, M, rf = self.conv2D_Wmats(weights, self.channels)
                 n_comp = M*rf # TODO: bug fixed, check valid
             else:
                 Wmats, N, M, n_comp = self.get_conv2d_fft(weights)
-            
+
+        # 3D conv layer (e.g. 3D nnU-Net encoders). Weight shape (out, in, kD, kH, kW).
+        # We extract one (NxM) matrix per (kD, kH, kW) position, matching the Conv2D path.
+        elif the_type == LAYER_TYPE.CONV3D:
+            Wmats, N, M, rf = self.conv3D_Wmats(weights, self.channels)
+            n_comp = M*rf
+
         elif the_type == LAYER_TYPE.NORM:
             #logger.info("Layer id {}  Layer norm has no matrices".format(self.layer_id))
             pass
@@ -1340,6 +1369,73 @@ class WWLayer:
         return Wmats, N, M, rf
     
     
+
+
+    def conv3D_Wmats(self, Wtensor, channels=CHANNELS.UNKNOWN):
+        """Extract W slices from a 5-D conv3D tensor of shape (N, M, i, j, k) or (i, j, k, M, N).
+        Returns i*j*k (N x M) matrices, with receptive field size (rf).
+
+        PyTorch's nn.Conv3d uses channels-first: weight is (out_ch, in_ch, kD, kH, kW),
+        i.e. N, M, i, j, k. We mirror conv2D_Wmats' logic on the leading two axes."""
+
+        logger.debug("conv3D_Wmats")
+
+        Wmats = []
+        s = Wtensor.shape
+        N, M, imax, jmax, kmax = s[0], s[1], s[2], s[3], s[4]
+
+        if N + M >= imax + jmax + kmax:
+            detected_channels = CHANNELS.LAST
+        else:
+            detected_channels = CHANNELS.FIRST
+
+        if channels == CHANNELS.UNKNOWN:
+            logger.debug("channels UNKNOWN, detected {}".format(self.channel_str(detected_channels)))
+            channels = detected_channels
+
+        if detected_channels == channels:
+            if channels == CHANNELS.LAST:
+                logger.debug("channels Last 5D tensor: {}x{} (NxM), {}x{}x{} (i,j,k)".format(N, M, imax, jmax, kmax))
+                for i in range(imax):
+                    for j in range(jmax):
+                        for k in range(kmax):
+                            W = Wtensor[:, :, i, j, k]
+                            if W.shape[0] < W.shape[1]:
+                                N, M = M, N
+                                W = W.T
+                            Wmats.append(W)
+            else:  # CHANNELS.FIRST: i,j,k,M,N layout
+                M, N, imax, jmax, kmax = imax, jmax, N, M, kmax
+                logger.debug("channels First 5D tensor: {}x{} (NxM), {}x{}x{} (i,j,k)".format(N, M, imax, jmax, kmax))
+                for i in range(imax):
+                    for j in range(jmax):
+                        for k in range(kmax):
+                            W = Wtensor[i, j, k, :, :]
+                            if W.shape[1] < W.shape[0]:
+                                N, M = M, N
+                                W = W.T
+                            Wmats.append(W)
+        else:
+            logger.warning("warning, expected channels {}, detected channels {}".format(
+                self.channel_str(channels), self.channel_str(detected_channels)))
+            if detected_channels == CHANNELS.LAST:
+                for i in range(N):
+                    for j in range(M):
+                        for k in range(imax):
+                            W = Wtensor[i, j, k, :, :]
+                            Wmats.append(W)
+            else:
+                for i in range(N):
+                    for j in range(M):
+                        for k in range(imax):
+                            W = Wtensor[:, :, i, j, k]
+                            Wmats.append(W)
+            N, M, imax, jmax, kmax = imax, jmax, kmax, N, M
+
+        rf = imax * jmax * kmax
+        logger.debug("get_conv3D_Wmats N={} M={} rf={} channels={}".format(N, M, rf, channels))
+
+        return Wmats, N, M, rf
 
 
     def permute_Wmats(self):
@@ -1750,10 +1846,10 @@ class WWLayerIterator(ModelIterator):
             logger.debug("layer not supported: Layer {} {}: N*rf {} > max_evals {}".format(layer_id, name, N , max_N))
             return False
         
-        elif the_type in [LAYER_TYPE.DENSE, LAYER_TYPE.CONV1D, LAYER_TYPE.CONV2D, LAYER_TYPE.EMBEDDING]:
+        elif the_type in [LAYER_TYPE.DENSE, LAYER_TYPE.CONV1D, LAYER_TYPE.CONV2D, LAYER_TYPE.CONV3D, LAYER_TYPE.EMBEDDING]:
             supported = True
-            
-               
+
+
         return supported
     
 
@@ -1764,8 +1860,8 @@ class WW2xSliceIterator(WWLayerIterator):
     def ww_slice_iter_(self):
         
         for ww_layer in self.ww_layer_iter_():
-            if ww_layer.the_type == LAYER_TYPE.CONV2D:
-                layer_id = ww_layer.layer_id                
+            if ww_layer.the_type in (LAYER_TYPE.CONV2D, LAYER_TYPE.CONV3D):
+                layer_id = ww_layer.layer_id
                 count = len(ww_layer.Wmats)
                 for iw, W in enumerate(ww_layer.Wmats):
                     ww_slice = deepcopy(ww_layer)
@@ -2892,7 +2988,7 @@ class WeightWatcher:
             if glorot_fix:
                 norm = self.glorot_norm_fix(W, N, M, rf_size)
                 
-            elif conv2d_norm and ww_layer.the_type is LAYER_TYPE.CONV2D:
+            elif conv2d_norm and ww_layer.the_type in (LAYER_TYPE.CONV2D, LAYER_TYPE.CONV3D):
                 # w_norm is reset in slices to fix this
                 norm = np.sqrt(ww_layer.conv2d_count/2.0)
                 
@@ -6811,6 +6907,8 @@ class WeightWatcher:
             the_type = LAYER_TYPE.DENSE
         elif str_type==CONV2D:
             the_type = LAYER_TYPE.CONV2D
+        elif str_type==CONV3D:
+            the_type = LAYER_TYPE.CONV3D
         elif str_type==CONV1D:
             the_type = LAYER_TYPE.CONV1D
         return the_type
